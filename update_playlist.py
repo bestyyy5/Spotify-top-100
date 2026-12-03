@@ -10,7 +10,7 @@ CLIENT_SECRET = os.environ["SPOTIFY_CLIENT_SECRET"]
 REFRESH_TOKEN = os.environ["SPOTIFY_REFRESH_TOKEN"]
 PLAYLIST_ID = os.environ["SPOTIFY_PLAYLIST_ID"]
 
-# Get Spotify access token
+# Authenticate with Spotify
 token_response = requests.post(
     "https://accounts.spotify.com/api/token",
     auth=(CLIENT_ID, CLIENT_SECRET),
@@ -21,14 +21,13 @@ token_response = requests.post(
     timeout=30
 )
 token_response.raise_for_status()
-access_token = token_response.json()["access_token"]
 
 headers = {
-    "Authorization": f"Bearer {access_token}",
+    "Authorization": "Bearer " + token_response.json()["access_token"],
     "Content-Type": "application/json"
 }
 
-# Get Kworb rankings
+# Retrieve Kworb rankings
 response = requests.get(
     "https://kworb.net/spotify/songs.html",
     headers={"User-Agent": "Mozilla/5.0"},
@@ -41,6 +40,7 @@ songs = []
 
 for row in soup.select("table tr"):
     cells = row.find_all("td")
+
     if len(cells) < 3:
         continue
 
@@ -56,9 +56,7 @@ for row in soup.select("table tr"):
         break
 
 if len(songs) != 100:
-    raise RuntimeError(
-        f"Found only {len(songs)} songs. Playlist unchanged."
-    )
+    raise RuntimeError("Could not retrieve 100 songs.")
 
 print(f"Found {len(songs)} songs on Kworb.")
 
@@ -66,17 +64,13 @@ def normalize(text):
     text = unicodedata.normalize("NFKD", text.casefold())
     return "".join(c for c in text if c.isalnum())
 
-# Search Spotify
-tracks = []
-
-for rank, (artist, title) in enumerate(songs, 1):
-
+def search(query):
     for attempt in range(5):
         result = requests.get(
             "https://api.spotify.com/v1/search",
             headers=headers,
             params={
-                "q": f"track:{title} artist:{artist}",
+                "q": query,
                 "type": "track",
                 "limit": 10
             },
@@ -84,64 +78,82 @@ for rank, (artist, title) in enumerate(songs, 1):
         )
 
         if result.status_code == 429:
-            wait = int(result.headers.get("Retry-After", "10"))
-            time.sleep(wait + 1)
+            time.sleep(int(result.headers.get("Retry-After", "10")) + 1)
             continue
 
         result.raise_for_status()
-        break
-    else:
-        raise RuntimeError("Spotify search rate limit exceeded.")
+        return result.json()["tracks"]["items"]
 
-    items = result.json()["tracks"]["items"]
+    raise RuntimeError("Spotify rate limit exceeded.")
+
+def find_track(artist, title):
+    queries = [
+        f"track:{title} artist:{artist}",
+        f"{artist} {title}"
+    ]
+
+    for query in queries:
+        items = search(query)
 
         artist_matches = [
-        item for item in items
-        if any(
-            normalize(a["name"]) == normalize(artist)
-            for a in item["artists"]
-        )
-    ]
-
-    # Prefer exact song titles
-    matches = [
-        item for item in artist_matches
-        if normalize(item["name"]) == normalize(title)
-    ]
-
-    # Allow additional soundtrack or featured artist text
-    if not matches:
-        matches = [
-            item for item in artist_matches
-            if item["name"].casefold().startswith(
-                title.casefold() + " - "
-            )
-            or item["name"].casefold().startswith(
-                title.casefold() + " ("
+            item for item in items
+            if any(
+                normalize(a["name"]) == normalize(artist)
+                for a in item["artists"]
             )
         ]
 
-    if not matches:
-        raise RuntimeError(
-            f"No exact match for #{rank}: {artist} - {title}. "
-            "Playlist unchanged."
-        )
+        # Exact title match
+        for item in artist_matches:
+            if normalize(item["name"]) == normalize(title):
+                return item
 
-    uri = matches[0]["uri"]
+        # Allow extended titles and soundtrack names
+        for item in artist_matches:
+            name = item["name"].casefold()
+            base = title.casefold()
+
+            if name.startswith(base + " - ") or name.startswith(base + " ("):
+                return item
+
+    return None
+
+tracks = []
+unmatched = []
+
+for rank, (artist, title) in enumerate(songs, 1):
+    item = find_track(artist, title)
+
+    if item is None:
+        unmatched.append(f"#{rank}: {artist} - {title}")
+        print(f"WARNING: No match for #{rank}: {artist} - {title}")
+        continue
+
+    uri = item["uri"]
 
     if uri in tracks:
-        raise RuntimeError("Duplicate track found. Playlist unchanged.")
+        unmatched.append(f"#{rank}: Duplicate track")
+        continue
 
     tracks.append(uri)
-    print(f"#{rank}: {artist} - {title}")
 
+    print(f"#{rank}: {artist} - {title} -> {item['name']}")
     time.sleep(0.5)
 
-# Safety check
+# Report all unmatched songs before stopping
+if unmatched:
+    print("\nUnmatched songs:")
+    for song in unmatched:
+        print(song)
+
+    raise RuntimeError(
+        f"Matched {len(tracks)}/100 songs. Playlist unchanged."
+    )
+
 if len(tracks) != 100:
     raise RuntimeError("Incomplete track list. Playlist unchanged.")
 
-# Replace playlist in ranking order
+# Replace playlist with ranked tracks
 result = requests.put(
     f"https://api.spotify.com/v1/playlists/{PLAYLIST_ID}/items",
     headers=headers,
