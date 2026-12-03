@@ -1,4 +1,3 @@
-
 import os
 import time
 import unicodedata
@@ -9,6 +8,11 @@ CLIENT_ID = os.environ["SPOTIFY_CLIENT_ID"]
 CLIENT_SECRET = os.environ["SPOTIFY_CLIENT_SECRET"]
 REFRESH_TOKEN = os.environ["SPOTIFY_REFRESH_TOKEN"]
 PLAYLIST_ID = os.environ["SPOTIFY_PLAYLIST_ID"]
+
+# Manually specified preferred track versions
+OVERRIDES = {
+    ("billie eilish", "lovely"): "0u2P5u6lvoDfwTYjAADbn4",
+}
 
 # Authenticate with Spotify
 token_response = requests.post(
@@ -35,7 +39,12 @@ response = requests.get(
 )
 response.raise_for_status()
 
-soup = BeautifulSoup(response.content, "html.parser", from_encoding="utf-8")
+soup = BeautifulSoup(
+    response.content,
+    "html.parser",
+    from_encoding="utf-8"
+)
+
 songs = []
 
 for row in soup.select("table tr"):
@@ -64,69 +73,171 @@ def normalize(text):
     text = unicodedata.normalize("NFKD", text.casefold())
     return "".join(c for c in text if c.isalnum())
 
-def search(query):
+def spotify_get(endpoint, params=None):
     for attempt in range(5):
         result = requests.get(
-            "https://api.spotify.com/v1/search",
+            endpoint,
             headers=headers,
-            params={
-                "q": query,
-                "type": "track",
-                "limit": 10
-            },
+            params=params,
             timeout=30
         )
 
         if result.status_code == 429:
-            time.sleep(int(result.headers.get("Retry-After", "10")) + 1)
+            wait = int(result.headers.get("Retry-After", "10"))
+            time.sleep(wait + 1)
             continue
 
         result.raise_for_status()
-        return result.json()["tracks"]["items"]
+        return result.json()
 
     raise RuntimeError("Spotify rate limit exceeded.")
 
+def search(query, offset=0):
+    result = spotify_get(
+        "https://api.spotify.com/v1/search",
+        {
+            "q": query,
+            "type": "track",
+            "limit": 10,
+            "offset": offset
+        }
+    )
+
+    return result["tracks"]["items"]
+
 def find_track(artist, title):
+
+    # Use manually selected original versions
+    override = OVERRIDES.get(
+        (artist.casefold(), title.casefold())
+    )
+
+    if override:
+        return spotify_get(
+            f"https://api.spotify.com/v1/tracks/{override}"
+        )
+
     queries = [
         f"track:{title} artist:{artist}",
         f"{artist} {title}"
     ]
 
-    for query in queries:
-        items = search(query)
+    candidates = {}
 
-        artist_matches = [
-            item for item in items
-            if any(
+    unwanted_versions = [
+        "live",
+        "acoustic",
+        "karaoke",
+        "instrumental",
+        "sped up",
+        "slowed",
+        "nightcore",
+        "remix",
+        "demo",
+        "radio edit"
+    ]
+
+    for query in queries:
+        for item in search(query):
+
+            if not item:
+                continue
+
+            if item.get("is_playable") is False:
+                continue
+
+            artist_match = any(
                 normalize(a["name"]) == normalize(artist)
                 for a in item["artists"]
             )
-        ]
 
-        # Exact title match
-        for item in artist_matches:
-            if normalize(item["name"]) == normalize(title):
-                return item
+            if not artist_match:
+                continue
 
-        # Allow extended titles and soundtrack names
-        for item in artist_matches:
             name = item["name"].casefold()
             base = title.casefold()
 
-            if name.startswith(base + " - ") or name.startswith(base + " ("):
-                return item
+            exact = normalize(name) == normalize(base)
 
-    return None
+            extended = (
+                name.startswith(base + " - ")
+                or name.startswith(base + " (")
+            )
+
+            if not exact and not extended:
+                continue
+
+            suffix = name[len(base):] if extended else ""
+
+            if any(
+                word in suffix and word not in base
+                for word in unwanted_versions
+            ):
+                # Allow known charted remix
+                if not (
+                    normalize(artist) == "eltonjohn"
+                    and normalize(title) == "coldheart"
+                    and "pnau" in name
+                ):
+                    continue
+
+            album = item["album"]
+
+            # Exclude compilation albums
+            if album.get("album_type") == "compilation":
+                continue
+
+            album_artists = album.get("artists", [])
+
+            # Require the original artist on the album
+            own_release = any(
+                normalize(a["name"]) == normalize(artist)
+                for a in album_artists
+            )
+
+            if not own_release:
+                continue
+
+            candidates[item["id"]] = item
+
+    if not candidates:
+        return None
+
+    def ranking(item):
+        album = item["album"]
+        album_name = album["name"].casefold()
+
+        reissue = any(
+            word in album_name
+            for word in [
+                "deluxe",
+                "anniversary",
+                "expanded",
+                "greatest hits",
+                "best of",
+                "collection"
+            ]
+        )
+
+        return (
+            normalize(item["name"]) != normalize(title),
+            reissue,
+            album.get("release_date") or "9999",
+            -int(item.get("popularity") or 0)
+        )
+
+    return min(candidates.values(), key=ranking)
 
 tracks = []
 unmatched = []
 
 for rank, (artist, title) in enumerate(songs, 1):
+
     item = find_track(artist, title)
 
     if item is None:
         unmatched.append(f"#{rank}: {artist} - {title}")
-        print(f"WARNING: No match for #{rank}: {artist} - {title}")
+        print(f"WARNING: No original release for #{rank}: {artist} - {title}")
         continue
 
     uri = item["uri"]
@@ -137,12 +248,18 @@ for rank, (artist, title) in enumerate(songs, 1):
 
     tracks.append(uri)
 
-    print(f"#{rank}: {artist} - {title} -> {item['name']}")
+    print(
+        f"#{rank}: {artist} - {title}"
+        f" | Album: {item['album']['name']}"
+        f" | Released: {item['album'].get('release_date', 'Unknown')}"
+    )
+
     time.sleep(0.5)
 
-# Report all unmatched songs before stopping
-if unmatched:
+# Protect existing playlist if any tracks are missing
+if unmatched or len(tracks) != 100:
     print("\nUnmatched songs:")
+
     for song in unmatched:
         print(song)
 
@@ -150,10 +267,7 @@ if unmatched:
         f"Matched {len(tracks)}/100 songs. Playlist unchanged."
     )
 
-if len(tracks) != 100:
-    raise RuntimeError("Incomplete track list. Playlist unchanged.")
-
-# Replace playlist with ranked tracks
+# Replace playlist in ranking order
 result = requests.put(
     f"https://api.spotify.com/v1/playlists/{PLAYLIST_ID}/items",
     headers=headers,
@@ -163,4 +277,4 @@ result = requests.put(
 
 result.raise_for_status()
 
-print("Successfully updated Spotify playlist with 100 songs.")
+print("Successfully updated Spotify playlist with 100 original releases.")
