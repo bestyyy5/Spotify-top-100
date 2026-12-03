@@ -14,6 +14,11 @@ OVERRIDES = {
     ("billie eilish", "lovely"): "0u2P5u6lvoDfwTYjAADbn4",
 }
 
+def log(message):
+    print(message, flush=True)
+
+log("Starting Spotify playlist update...")
+
 # Authenticate with Spotify
 token_response = requests.post(
     "https://accounts.spotify.com/api/token",
@@ -31,7 +36,11 @@ headers = {
     "Content-Type": "application/json"
 }
 
+log("Spotify authentication successful.")
+
 # Retrieve Kworb rankings
+log("Retrieving Kworb rankings...")
+
 response = requests.get(
     "https://kworb.net/spotify/songs.html",
     headers={"User-Agent": "Mozilla/5.0"},
@@ -67,14 +76,16 @@ for row in soup.select("table tr"):
 if len(songs) != 100:
     raise RuntimeError("Could not retrieve 100 songs.")
 
-print(f"Found {len(songs)} songs on Kworb.")
+log(f"Found {len(songs)} songs on Kworb.")
 
 def normalize(text):
     text = unicodedata.normalize("NFKD", text.casefold())
     return "".join(c for c in text if c.isalnum())
 
 def spotify_get(endpoint, params=None):
+
     for attempt in range(5):
+
         result = requests.get(
             endpoint,
             headers=headers,
@@ -83,7 +94,20 @@ def spotify_get(endpoint, params=None):
         )
 
         if result.status_code == 429:
+
             wait = int(result.headers.get("Retry-After", "10"))
+
+            log(
+                f"Spotify rate limit reached. "
+                f"Retry after {wait} seconds."
+            )
+
+            if wait > 300:
+                raise RuntimeError(
+                    f"Spotify requested a wait of {wait} seconds. "
+                    "Stopping to protect the existing playlist."
+                )
+
             time.sleep(wait + 1)
             continue
 
@@ -92,14 +116,14 @@ def spotify_get(endpoint, params=None):
 
     raise RuntimeError("Spotify rate limit exceeded.")
 
-def search(query, offset=0):
+def search(query):
+
     result = spotify_get(
         "https://api.spotify.com/v1/search",
         {
             "q": query,
             "type": "track",
-            "limit": 10,
-            "offset": offset
+            "limit": 10
         }
     )
 
@@ -113,6 +137,9 @@ def find_track(artist, title):
     )
 
     if override:
+
+        log(f"Using manual override for {artist} - {title}")
+
         return spotify_get(
             f"https://api.spotify.com/v1/tracks/{override}"
         )
@@ -137,11 +164,13 @@ def find_track(artist, title):
         "radio edit"
     ]
 
-    candidates = {}
+    fallback = None
 
-    for query_index, query in enumerate(queries):
+    for query in queries:
 
-        for search_rank, item in enumerate(search(query)):
+        results = search(query)
+
+        for item in results:
 
             if not item:
                 continue
@@ -149,6 +178,7 @@ def find_track(artist, title):
             if item.get("is_playable") is False:
                 continue
 
+            # Require correct artist
             artist_match = any(
                 normalize(a["name"]) == normalize(artist)
                 for a in item["artists"]
@@ -172,10 +202,13 @@ def find_track(artist, title):
 
             suffix = name[len(base):] if extended else ""
 
+            # Exclude unwanted versions
             if any(
                 word in suffix and word not in base
                 for word in unwanted_versions
             ):
+
+                # Allow known charted remix
                 if not (
                     normalize(artist) == "eltonjohn"
                     and normalize(title) == "coldheart"
@@ -189,7 +222,7 @@ def find_track(artist, title):
             if album.get("album_type") == "compilation":
                 continue
 
-            # Require the original artist on the album
+            # Require original artist on the album
             album_artists = album.get("artists", [])
 
             own_release = any(
@@ -200,55 +233,57 @@ def find_track(artist, title):
             if not own_release:
                 continue
 
-            # Preserve Spotify's search ranking
+            # Immediately return the first valid exact match
+            # Preserve Spotify's natural search ranking
             # Do not penalize deluxe or expanded editions
-            score = (
-                not exact,
-                query_index,
-                search_rank
-            )
+            if exact:
+                return item
 
-            track_id = item["id"]
+            # Save the first valid extended-title version
+            if fallback is None:
+                fallback = item
 
-            if (
-                track_id not in candidates
-                or score < candidates[track_id][0]
-            ):
-                candidates[track_id] = (score, item)
+        # Only perform another search if necessary
+        time.sleep(0.5)
 
-    if not candidates:
-        return None
-
-    # Choose the highest-ranked valid Spotify result
-    best_score, best_item = min(
-        candidates.values(),
-        key=lambda candidate: candidate[0]
-    )
-
-    return best_item
+    return fallback
 
 tracks = []
 unmatched = []
 
+log("Matching songs against Spotify...")
+
 for rank, (artist, title) in enumerate(songs, 1):
+
+    log(f"Searching #{rank}/100: {artist} - {title}")
 
     item = find_track(artist, title)
 
     if item is None:
+
         unmatched.append(f"#{rank}: {artist} - {title}")
-        print(f"WARNING: No valid release for #{rank}: {artist} - {title}")
+
+        log(
+            f"WARNING: No valid release for "
+            f"#{rank}: {artist} - {title}"
+        )
+
         continue
 
     uri = item["uri"]
 
     if uri in tracks:
+
         unmatched.append(f"#{rank}: Duplicate track")
+
+        log(f"WARNING: Duplicate track at #{rank}")
+
         continue
 
     tracks.append(uri)
 
-    print(
-        f"#{rank}: {artist} - {title}"
+    log(
+        f"MATCHED #{rank}: {artist} - {title}"
         f" | Album: {item['album']['name']}"
         f" | Released: {item['album'].get('release_date', 'Unknown')}"
         f" | Track ID: {item['id']}"
@@ -258,16 +293,19 @@ for rank, (artist, title) in enumerate(songs, 1):
 
 # Protect existing playlist if any tracks are missing
 if unmatched or len(tracks) != 100:
-    print("\nUnmatched songs:")
+
+    log("\nUnmatched songs:")
 
     for song in unmatched:
-        print(song)
+        log(song)
 
     raise RuntimeError(
         f"Matched {len(tracks)}/100 songs. Playlist unchanged."
     )
 
 # Replace playlist in ranking order
+log("All 100 songs matched. Updating playlist...")
+
 result = requests.put(
     f"https://api.spotify.com/v1/playlists/{PLAYLIST_ID}/items",
     headers=headers,
@@ -277,4 +315,4 @@ result = requests.put(
 
 result.raise_for_status()
 
-print("Successfully updated Spotify playlist with 100 preferred releases.")
+log("Successfully updated Spotify playlist with 100 preferred releases.")
