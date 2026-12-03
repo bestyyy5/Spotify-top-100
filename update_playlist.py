@@ -95,14 +95,31 @@ for rank, (artist, title) in enumerate(songs, 1):
 
     items = result.json()["tracks"]["items"]
 
-    matches = [
+        artist_matches = [
         item for item in items
-        if normalize(item["name"]) == normalize(title)
-        and any(
+        if any(
             normalize(a["name"]) == normalize(artist)
             for a in item["artists"]
         )
     ]
+
+    # Prefer exact song titles
+    matches = [
+        item for item in artist_matches
+        if normalize(item["name"]) == normalize(title)
+    ]
+
+    # Allow additional soundtrack or featured artist text
+    if not matches:
+        matches = [
+            item for item in artist_matches
+            if item["name"].casefold().startswith(
+                title.casefold() + " - "
+            )
+            or item["name"].casefold().startswith(
+                title.casefold() + " ("
+            )
+        ]
 
     if not matches:
         raise RuntimeError(
