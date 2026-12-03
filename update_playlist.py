@@ -107,7 +107,7 @@ def search(query, offset=0):
 
 def find_track(artist, title):
 
-    # Use manually selected original versions
+    # Use manually selected preferred versions
     override = OVERRIDES.get(
         (artist.casefold(), title.casefold())
     )
@@ -117,12 +117,12 @@ def find_track(artist, title):
             f"https://api.spotify.com/v1/tracks/{override}"
         )
 
+    # Prioritize natural Spotify search results
     queries = [
+        f"{title} {artist}",
         f"track:{title} artist:{artist}",
         f"{artist} {title}"
     ]
-
-    candidates = {}
 
     unwanted_versions = [
         "live",
@@ -137,8 +137,11 @@ def find_track(artist, title):
         "radio edit"
     ]
 
-    for query in queries:
-        for item in search(query):
+    candidates = {}
+
+    for query_index, query in enumerate(queries):
+
+        for search_rank, item in enumerate(search(query)):
 
             if not item:
                 continue
@@ -173,7 +176,6 @@ def find_track(artist, title):
                 word in suffix and word not in base
                 for word in unwanted_versions
             ):
-                # Allow known charted remix
                 if not (
                     normalize(artist) == "eltonjohn"
                     and normalize(title) == "coldheart"
@@ -187,9 +189,9 @@ def find_track(artist, title):
             if album.get("album_type") == "compilation":
                 continue
 
+            # Require the original artist on the album
             album_artists = album.get("artists", [])
 
-            # Require the original artist on the album
             own_release = any(
                 normalize(a["name"]) == normalize(artist)
                 for a in album_artists
@@ -198,35 +200,32 @@ def find_track(artist, title):
             if not own_release:
                 continue
 
-            candidates[item["id"]] = item
+            # Preserve Spotify's search ranking
+            # Do not penalize deluxe or expanded editions
+            score = (
+                not exact,
+                query_index,
+                search_rank
+            )
+
+            track_id = item["id"]
+
+            if (
+                track_id not in candidates
+                or score < candidates[track_id][0]
+            ):
+                candidates[track_id] = (score, item)
 
     if not candidates:
         return None
 
-    def ranking(item):
-        album = item["album"]
-        album_name = album["name"].casefold()
+    # Choose the highest-ranked valid Spotify result
+    best_score, best_item = min(
+        candidates.values(),
+        key=lambda candidate: candidate[0]
+    )
 
-        reissue = any(
-            word in album_name
-            for word in [
-                "deluxe",
-                "anniversary",
-                "expanded",
-                "greatest hits",
-                "best of",
-                "collection"
-            ]
-        )
-
-        return (
-            normalize(item["name"]) != normalize(title),
-            reissue,
-            album.get("release_date") or "9999",
-            -int(item.get("popularity") or 0)
-        )
-
-    return min(candidates.values(), key=ranking)
+    return best_item
 
 tracks = []
 unmatched = []
@@ -237,7 +236,7 @@ for rank, (artist, title) in enumerate(songs, 1):
 
     if item is None:
         unmatched.append(f"#{rank}: {artist} - {title}")
-        print(f"WARNING: No original release for #{rank}: {artist} - {title}")
+        print(f"WARNING: No valid release for #{rank}: {artist} - {title}")
         continue
 
     uri = item["uri"]
@@ -252,6 +251,7 @@ for rank, (artist, title) in enumerate(songs, 1):
         f"#{rank}: {artist} - {title}"
         f" | Album: {item['album']['name']}"
         f" | Released: {item['album'].get('release_date', 'Unknown')}"
+        f" | Track ID: {item['id']}"
     )
 
     time.sleep(0.5)
@@ -277,4 +277,4 @@ result = requests.put(
 
 result.raise_for_status()
 
-print("Successfully updated Spotify playlist with 100 original releases.")
+print("Successfully updated Spotify playlist with 100 preferred releases.")
