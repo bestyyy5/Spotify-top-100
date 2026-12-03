@@ -35,7 +35,7 @@ response = requests.get(
 )
 response.raise_for_status()
 
-soup = BeautifulSoup(response.text, "html.parser")
+soup = BeautifulSoup(response.content, "html.parser", from_encoding="utf-8")
 songs = []
 
 for row in soup.select("table tr"):
